@@ -29,7 +29,7 @@ func main() {
 
 	port := flag.Int("port", 5060, "SIP server port")
 	callbackURL := flag.String("callback-url", "", "HTTP callback URL for INVITE notifications (optional)")
-	twilioPort := flag.Int("twilio-port", 8080, "Twilio webhook server port")
+	twilioPort := flag.Int("twilio-port", 8080, "Twilio webhook server port (0 disables it)")
 	sipUsername := flag.String("sip-username", "", "SIP username for Twilio")
 	sipPassword := flag.String("sip-password", "", "SIP password for Twilio")
 	publicIP := flag.String("public-ip", "", "Public IP address (defaults to first non-localhost interface)")
@@ -56,6 +56,7 @@ func main() {
 	config := &Config{
 		Port:        *port,
 		CallbackURL: *callbackURL,
+		PublicIP:    actualPublicIP,
 	}
 
 	// Create media handler factory
@@ -111,6 +112,7 @@ func main() {
 type Config struct {
 	Port        int
 	CallbackURL string
+	PublicIP    string
 }
 
 // MediaHandlerFactory creates media handlers

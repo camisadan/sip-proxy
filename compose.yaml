@@ -1,0 +1,25 @@
+services:
+  sip-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sip-proxy:local
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    command:
+      - --port=5060
+      - --twilio-port=0
+      - --public-ip=${SIP_ADVERTISE_IP:?Set SIP_ADVERTISE_IP in .env}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 20s

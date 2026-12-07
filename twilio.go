@@ -60,6 +60,11 @@ func (t *TwilioServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 // Start begins listening for webhook requests
 func (t *TwilioServer) Start() error {
+	if t.port <= 0 {
+		slog.Info("Twilio webhook server disabled", "event", "twilio_server_disabled")
+		return nil
+	}
+
 	http.HandleFunc("/", t.handleWebhook)
 
 	addr := fmt.Sprintf(":%d", t.port)

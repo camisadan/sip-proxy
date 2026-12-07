@@ -1,0 +1,13 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+!.env.docker.example
+*.log
+*.out
+*.test
+sip-proxy
+bin/
+dist/
+coverage/

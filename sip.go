@@ -646,7 +646,10 @@ func (s *SIPServer) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 	sessionID := time.Now().Unix()
 	sessionVersion := sessionID
 	rtpPort := session.RTPPort
-	localIP := getPublicIP()
+	localIP := s.config.PublicIP
+	if localIP == "" {
+		localIP = getPublicIP()
+	}
 
 	// Create SDP session description
 	sd := &sdp.SessionDescription{
