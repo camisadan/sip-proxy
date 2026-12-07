@@ -15,7 +15,7 @@ cp .env.docker.example .env
 $EDITOR .env
 ```
 
-Set `GOOGLE_API_KEY`, leave `GEMINI_MODEL=gemini-3.8-live` (or choose another currently supported Live API model), and replace `SIP_ADVERTISE_IP` with the Docker host's LAN IPv4 address. It must be a numeric IPv4 address such as `192.168.1.41`, not a hostname or domain name. Do not use `192.168.1.XX` literally.
+Set `GOOGLE_API_KEY`, leave `GEMINI_MODEL=gemini-4-live` (or choose another currently supported Live API model), and replace `SIP_ADVERTISE_IP` with the Docker host's LAN IPv4 address. It must be a numeric IPv4 address such as `192.168.1.41`, not a hostname or domain name. Do not use `192.168.1.XX` literally.
 
 Build and start:
 
@@ -53,7 +53,7 @@ Configure MikoPBX to send an outbound SIP INVITE to the Docker host's `SIP_ADVER
 
 **Important:** the upstream SIP listener does not authenticate inbound INVITEs. Restrict UDP/5060 at the firewall to the MikoPBX host (and keep the service on a trusted LAN). Do not expose this listener directly to the public Internet.
 
-The application defaults to `gemini-3.8-live`; set `GEMINI_MODEL` in `.env` to override it. The Compose configuration sets `--twilio-port=0`; the accompanying source patch makes port zero disable the optional Twilio webhook listener. For Twilio use, change this to a real port and separately secure/restrict the webhook.
+The application defaults to `gemini-4-live`; set `GEMINI_MODEL` in `.env` to override it. The proxy sends decoded phone audio as native 8 kHz PCM (`audio/pcm;rate=8000`), using Gemini Live's telephony audio path. `GEMINI_ACTIVITY_HANDLING=NO_INTERRUPTION` is the default to prevent phone echo from cutting off the assistant; set it to `START_OF_ACTIVITY_INTERRUPTS` if you want callers to barge in. The Compose configuration sets `--twilio-port=0`; the accompanying source patch makes port zero disable the optional Twilio webhook listener. For Twilio use, change this to a real port and separately secure/restrict the webhook.
 
 ## Build without Compose
 

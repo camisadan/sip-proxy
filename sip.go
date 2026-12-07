@@ -55,6 +55,7 @@ type Session struct {
 	rtpLastSendTime time.Time
 	rtpStateMux     sync.Mutex
 	rtpPacketQueue  chan []byte // Queue for outgoing RTP packets (PCM data)
+	rtpWriter       *SIPRTPWriter
 	stopRTPSender   chan struct{}
 }
 
@@ -100,40 +101,37 @@ func (p *SIPParticipant) FlushQueue() {
 // SIPRTPWriter implements io.Writer to send RTP packets back to SIP client
 type SIPRTPWriter struct {
 	session *Session
+	mu sync.Mutex
+	pendingPCM []byte
 }
 
-// Write enqueues PCM audio data to be sent as RTP packets
-// Expects p to contain raw PCM audio data (16-bit LPCM)
-func (w *SIPRTPWriter) Write(p []byte) (n int, err error) {
-	// Split the incoming audio into 20ms chunks for RTP packetization
-	// Audio is 16-bit PCM at 8000 Hz
-	chunks := splitIntoChunks(p, 8000, 20)
-
-	// Enqueue each chunk separately
-	for _, chunk := range chunks {
-		// Make a copy of the chunk since it might be reused
-		chunkCopy := make([]byte, len(chunk))
-		copy(chunkCopy, chunk)
-
-		// Enqueue the PCM chunk for the packet sender goroutine to process
+// Write keeps a carry buffer so Gemini audio fragments are packetised as complete
+// 20 ms RTP frames instead of dropping each fragment's incomplete final frame.
+func (w *SIPRTPWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 { return 0, nil }
+	const frameSize = 320
+	w.mu.Lock(); defer w.mu.Unlock()
+	w.pendingPCM = append(w.pendingPCM, p...)
+	for len(w.pendingPCM) >= frameSize {
+		chunk := make([]byte, frameSize)
+		copy(chunk, w.pendingPCM[:frameSize])
+		w.pendingPCM = w.pendingPCM[frameSize:]
 		select {
-		case w.session.rtpPacketQueue <- chunkCopy:
-			// Successfully enqueued
+		case w.session.rtpPacketQueue <- chunk:
 		default:
-			// Queue is full, log and drop chunk
-			slog.Warn("RTP queue full, dropping chunk",
-				"event", "rtp_queue_full",
-				"session", w.session.CallID,
-				"chunk_size", len(chunk))
+			slog.Warn("RTP queue full, dropping complete 20 ms frame", "event", "rtp_queue_full", "session", w.session.CallID, "chunk_size", frameSize)
 		}
 	}
-
-	// Return the total number of bytes processed
+	if len(w.pendingPCM) > 0 && cap(w.pendingPCM) > frameSize*2 { w.pendingPCM = append([]byte(nil), w.pendingPCM...) }
 	return len(p), nil
 }
 
+// FlushPending discards an incomplete frame when Gemini interrupts.
+func (w *SIPRTPWriter) FlushPending() { w.mu.Lock(); w.pendingPCM = nil; w.mu.Unlock() }
+
 // FlushQueue drains all pending RTP packets from the queue (called on interruption)
 func (s *Session) FlushQueue() {
+	if s.rtpWriter != nil { s.rtpWriter.FlushPending() }
 	flushedCount := 0
 	// Drain the queue without blocking
 	for {
@@ -609,6 +607,7 @@ func (s *SIPServer) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 
 	// Set up the SIP participant writer to send packets back to SIP client
 	sipWriter := &SIPRTPWriter{session: session}
+	session.rtpWriter = sipWriter
 	sipParticipant.SetWriter(sipWriter)
 
 	// Add SIP participant to media bridge now that writer is set

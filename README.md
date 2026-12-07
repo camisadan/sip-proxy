@@ -1,7 +1,6 @@
 # SIP to Gemini Proxy
 
-> Fork Notice:
-> This fork adds a docker build for https://github.com/livetok-ai/sip-proxy.
+> forked from [livetok-ai/sip-proxy](https://github.com/livetok-ai/sip-proxy). adds docker support, configurable Gemini models, and SIP/RTP audio fixes for telephony.
 
 
 A lightweight SIP proxy server that bridges telephony systems with Google's Gemini Live API, enabling real-time voice AI conversations over traditional phone infrastructure.
@@ -91,8 +90,8 @@ Create a `.env` file in the project root (use [.env.example](.env.example) as a 
 # Required: Google API key for Gemini AI
 GOOGLE_API_KEY=your-api-key-here
 
-# Optional: Gemini Live model (default: gemini-3.8-live)
-GEMINI_MODEL=gemini-3.8-live
+# Optional: Gemini Live model (default: gemini-4-live)
+GEMINI_MODEL=gemini-4-live
 
 # Optional: Log output format (json or text)
 # Default: json
@@ -271,11 +270,12 @@ app.listen(3000, () => {
 
 ### Sample Rate Conversion
 - **SIP/RTP**: 8000 Hz (telephony standard)
-- **Gemini Input**: 16000 Hz (upsampled from 8kHz)
-- **Gemini Output**: 24000 Hz (downsampled to 8kHz)
+- **Gemini Input**: 8000 Hz (native decoded telephony PCM)
+- **Gemini Output**: 24000 Hz (continuously resampled to 8kHz)
 
 ### RTP Packetization
 - 20ms packet duration (160 samples at 8kHz)
+- Audio fragments are carried across chunk boundaries before packetisation
 - Proper RTP timestamp and sequence number handling
 - Packet queue for smooth transmission
 
@@ -370,7 +370,8 @@ LOG_LEVEL=debug ./sip-proxy
 
 ## Limitations
 
-- Uses the Gemini Live model from `GEMINI_MODEL` (default: `gemini-3.8-live`).
+- Uses the Gemini Live model from `GEMINI_MODEL` (default: `gemini-4-live`).
+- `GEMINI_ACTIVITY_HANDLING` defaults to `NO_INTERRUPTION` to avoid false barge-in from phone echo; set it to `START_OF_ACTIVITY_INTERRUPTS` to enable barge-in.
 - No DTMF (touch-tone) support currently
 - No call recording functionality
 - No conference call support (architecture supports it, not implemented)

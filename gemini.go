@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync"
 	"time"
+	"strings"
 
 	"github.com/zaf/resample"
 	"google.golang.org/genai"
@@ -33,9 +34,10 @@ type GeminiHandler struct {
 	audioWriter       *GeminiAudioWriter
 	sessionClosed     bool
 	sessionMu         sync.RWMutex
-	sessionConfig     *SessionConfig
-	firstDataReceived bool
-	firstDataMu       sync.Mutex
+	sessionConfig      *SessionConfig
+	outputResamplerMu  sync.Mutex
+	outputResampler    *resample.Resampler
+	outputResamplerBuf bytes.Buffer
 }
 
 // GeminiAudioWriter implements io.Writer to forward PCM audio to Gemini
@@ -43,121 +45,22 @@ type GeminiAudioWriter struct {
 	handler *GeminiHandler
 }
 
-// Write receives PCM audio data and forwards it to Gemini
-func (w *GeminiAudioWriter) Write(pcmData []byte) (n int, err error) {
-	// Commented out for performance - uncomment if debugging audio write
-	// slog.Debug("Gemini audio write",
-	// 	"event", "gemini_audio_write",
-	// 	"participant", w.handler.participantID,
-	// 	"size_bytes", len(pcmData))
-
+// Write receives decoded 8 kHz mono PCM from the SIP/RTP stream and forwards it to Gemini.
+func (w *GeminiAudioWriter) Write(pcmData []byte) (int, error) {
+	if len(pcmData) == 0 { return 0, nil }
+	if len(pcmData)%2 != 0 { return 0, fmt.Errorf("PCM input has an odd byte count: %d", len(pcmData)) }
 	w.handler.sessionMu.RLock()
 	sessionClosed := w.handler.sessionClosed
 	session := w.handler.session
 	w.handler.sessionMu.RUnlock()
-
-	if session == nil || sessionClosed {
-		// Return io.ErrClosedPipe to signal a terminal error that should stop retries
-		return 0, io.ErrClosedPipe
-	}
-
-	if len(pcmData) == 0 {
-		slog.Warn("Empty PCM data received",
-			"event", "gemini_audio_warn",
-			"participant", w.handler.participantID)
-		return len(pcmData), nil // Don't treat as error
-	}
-
-	// Check if this is the first data received and send Hello message
-	w.handler.firstDataMu.Lock()
-	if !w.handler.firstDataReceived {
-		w.handler.firstDataReceived = true
-		w.handler.firstDataMu.Unlock()
-
-		// Send initial "Hello" message to start the conversation
-		turnComplete := true
-		err := session.SendClientContent(genai.LiveClientContentInput{
-			Turns: []*genai.Content{
-				genai.NewContentFromText("Hello", genai.RoleUser),
-			},
-			TurnComplete: &turnComplete,
-		})
-		if err != nil {
-			slog.Warn("Failed to send initial Hello message",
-				"event", "hello_message_failed",
-				"participant", w.handler.participantID,
-				"error", err.Error())
-			// Don't return error, continue anyway
-		} else {
-			slog.Info("Sent initial Hello message to Gemini",
-				"event", "hello_message_sent",
-				"participant", w.handler.participantID)
-		}
-	} else {
-		w.handler.firstDataMu.Unlock()
-	}
-
-	// Resample from 8000 Hz to 16000 Hz for Gemini
-	// Gemini expects 16kHz PCM audio
-	// Create a local resampler for this packet
-	var outputBuf bytes.Buffer
-	resampler, err := resample.New(&outputBuf, 8000.0, 16000.0, 1, resample.I16, resample.HighQ)
-	if err != nil {
-		slog.Error("Failed to create 8kHz->16kHz resampler",
-			"event", "resample_error",
-			"participant", w.handler.participantID,
-			"error", err.Error())
+	if session == nil || sessionClosed { return 0, io.ErrClosedPipe }
+	// Gemini Live supports native 8 kHz telephony PCM. Send decoded G.711 directly.
+	realtimeInput := genai.LiveRealtimeInput{Audio: &genai.Blob{MIMEType: "audio/pcm;rate=8000", Data: pcmData}}
+	if err := session.SendRealtimeInput(realtimeInput); err != nil {
+		slog.Error("Error sending audio to Gemini", "event", "gemini_audio_error", "participant", w.handler.participantID, "input_rate", 8000, "input_bytes", len(pcmData), "error", err.Error())
 		return 0, err
 	}
-
-	_, err = resampler.Write(pcmData)
-	if err != nil {
-		slog.Error("Failed to write audio for resampling to 16kHz",
-			"event", "resample_error",
-			"participant", w.handler.participantID,
-			"error", err.Error())
-		return 0, err
-	}
-
-	// Close to flush the resampler buffer to outputBuf
-	err = resampler.Close()
-	if err != nil {
-		slog.Error("Failed to resample audio to 16kHz",
-			"event", "resample_error",
-			"participant", w.handler.participantID,
-			"error", err.Error())
-		return 0, err
-	}
-
-	resampledAudio := outputBuf.Bytes()
-
-	// Send to Gemini using LiveRealtimeInput
-	// Linear PCM 16-bit at 16000 Hz sample rate
-	realtimeInput := genai.LiveRealtimeInput{
-		Audio: &genai.Blob{
-			MIMEType: "audio/pcm;rate=16000",
-			Data:     resampledAudio,
-		},
-	}
-
-	if err := w.handler.session.SendRealtimeInput(realtimeInput); err != nil {
-		slog.Error("Error sending audio to Gemini",
-			"event", "gemini_audio_error",
-			"participant", w.handler.participantID,
-			"error", err.Error())
-		return 0, err
-	}
-
-	// Commented out for performance - uncomment if debugging audio sent
-	
-	if GEMINI_DEBUG {	
-		slog.Debug("Successfully sent PCM to Gemini",
-		"event", "gemini_audio_sent",
-		"participant", w.handler.participantID,
-		"resampled_bytes", len(resampledAudio),
-		"original_bytes", len(pcmData))
-	}
-
+	if GEMINI_DEBUG { slog.Debug("Successfully sent 8 kHz PCM to Gemini", "event", "gemini_audio_sent", "participant", w.handler.participantID, "input_bytes", len(pcmData)) }
 	return len(pcmData), nil
 }
 
@@ -229,7 +132,7 @@ func (g *GeminiHandler) Start() error {
 	// Use the configured Gemini Live model, defaulting to the current stable model.
 	model := os.Getenv("GEMINI_MODEL")
 	if model == "" {
-		model = "gemini-3.8-live"
+		model = "gemini-4-live"
 	}
 
 	slog.Info("Connecting to Gemini model",
@@ -273,6 +176,16 @@ func (g *GeminiHandler) Start() error {
 		}
 	}
 
+	// Avoid false barge-in when phone echo or line noise is detected as caller activity.
+	// Set GEMINI_ACTIVITY_HANDLING=START_OF_ACTIVITY_INTERRUPTS to enable barge-in.
+	activityHandling := genai.ActivityHandlingNoInterruption
+	switch strings.ToUpper(strings.TrimSpace(os.Getenv("GEMINI_ACTIVITY_HANDLING"))) {
+	case "", "NO_INTERRUPTION": activityHandling = genai.ActivityHandlingNoInterruption
+	case "START_OF_ACTIVITY_INTERRUPTS": activityHandling = genai.ActivityHandlingStartOfActivityInterrupts
+	default:
+		slog.Warn("Unknown GEMINI_ACTIVITY_HANDLING value; using NO_INTERRUPTION", "event", "gemini_activity_handling_invalid", "value", os.Getenv("GEMINI_ACTIVITY_HANDLING"))
+	}
+	slog.Info("Configured Gemini activity handling", "event", "gemini_activity_handling", "value", activityHandling)
 	// Connect to Gemini Live API
 	session, err := g.client.Live.Connect(g.ctx, model, &genai.LiveConnectConfig{
 		ResponseModalities: []genai.Modality{genai.ModalityAudio},
@@ -282,6 +195,7 @@ func (g *GeminiHandler) Start() error {
 			},
 		},
 		SpeechConfig:             speechConfig,
+		RealtimeInputConfig: &genai.RealtimeInputConfig{ActivityHandling: activityHandling},
 		InputAudioTranscription:  &genai.AudioTranscriptionConfig{},
 		OutputAudioTranscription: &genai.AudioTranscriptionConfig{},
 	})
@@ -300,6 +214,46 @@ func (g *GeminiHandler) Start() error {
 	go g.receiveResponses()
 
 	return nil
+}
+
+// resampleOutputAudio converts Gemini's 24 kHz PCM stream to 8 kHz PCM for RTP.
+func (g *GeminiHandler) resampleOutputAudio(audioData []byte) ([]byte, error) {
+	g.outputResamplerMu.Lock(); defer g.outputResamplerMu.Unlock()
+	if g.outputResampler == nil {
+		resampler, err := resample.New(&g.outputResamplerBuf, 24000.0, 8000.0, 1, resample.I16, resample.HighQ)
+		if err != nil { return nil, fmt.Errorf("create 24 kHz to 8 kHz resampler: %w", err) }
+		g.outputResampler = resampler
+	}
+	g.outputResamplerBuf.Reset()
+	if _, err := g.outputResampler.Write(audioData); err != nil { g.outputResamplerBuf.Reset(); return nil, fmt.Errorf("write output audio to resampler: %w", err) }
+	output := append([]byte(nil), g.outputResamplerBuf.Bytes()...)
+	g.outputResamplerBuf.Reset()
+	return output, nil
+}
+
+// resetOutputResampler discards filter history after a model interruption.
+func (g *GeminiHandler) resetOutputResampler() {
+	g.outputResamplerMu.Lock(); defer g.outputResamplerMu.Unlock()
+	g.outputResamplerBuf.Reset()
+	if g.outputResampler != nil {
+		if err := g.outputResampler.Reset(&g.outputResamplerBuf); err != nil {
+			slog.Error("Failed to reset Gemini output resampler", "event", "gemini_resample_reset_error", "participant", g.participantID, "error", err.Error())
+			if closeErr := g.outputResampler.Close(); closeErr != nil { slog.Warn("Failed to close old Gemini output resampler", "event", "gemini_resample_close_error", "error", closeErr.Error()) }
+			g.outputResampler = nil
+		}
+	}
+	g.outputResamplerBuf.Reset()
+}
+
+// closeOutputResampler releases the native SoXR state allocated for this call.
+func (g *GeminiHandler) closeOutputResampler() {
+	g.outputResamplerMu.Lock(); defer g.outputResamplerMu.Unlock()
+	if g.outputResampler != nil {
+		g.outputResamplerBuf.Reset()
+		if err := g.outputResampler.Close(); err != nil { slog.Warn("Failed to close Gemini output resampler", "event", "gemini_resample_close_error", "participant", g.participantID, "error", err.Error()) }
+		g.outputResampler = nil
+	}
+	g.outputResamplerBuf.Reset()
 }
 
 // receiveResponses handles incoming responses from Gemini
@@ -381,53 +335,19 @@ func (g *GeminiHandler) receiveResponses() {
 						// Audio data is already binary PCM, no base64 decoding needed
 						audioData := blob.Data
 
-						// Resample from 24000 Hz to 8000 Hz
-						// Create a local resampler for this packet
-						var outputBuf bytes.Buffer
-						resampler, err := resample.New(&outputBuf, 24000.0, 8000.0, 1, resample.I16, resample.HighQ)
+						// Keep one resampler alive for the call so filter history and
+						// samples are preserved across Live API audio fragment boundaries.
+						resampledAudio, err := g.resampleOutputAudio(audioData)
 						if err != nil {
-							slog.Error("Failed to create 24kHz->8kHz resampler",
-								"event", "gemini_resample_error",
-								"participant", g.participantID,
-								"error", err.Error())
+							slog.Error("Failed to resample Gemini output audio", "event", "gemini_resample_error", "participant", g.participantID, "error", err.Error())
 							continue
 						}
-
-						_, err = resampler.Write(audioData)
-						if err != nil {
-							slog.Error("Failed to write audio for resampling",
-								"event", "gemini_resample_error",
-								"participant", g.participantID,
-								"error", err.Error())
-							continue
-						}
-
-						// Close to flush the resampler buffer to outputBuf
-						err = resampler.Close()
-						if err != nil {
-							slog.Error("Failed to resample audio",
-								"event", "gemini_resample_error",
-								"participant", g.participantID,
-								"error", err.Error())
-							continue
-						}
-
-						resampledAudio := outputBuf.Bytes()
-
-						// Broadcast the full resampled audio buffer
-						// The receiving participant (SIP) will handle chunking into RTP packets
+						if len(resampledAudio) == 0 { continue }
 						if err := g.BroadcastResponse(resampledAudio); err != nil {
-							slog.Error("Error broadcasting Gemini audio",
-								"event", "gemini_bcast_error",
-								"participant", g.participantID,
-								"error", err.Error())
+							slog.Error("Error broadcasting Gemini audio", "event", "gemini_bcast_error", "participant", g.participantID, "error", err.Error())
 							continue
 						}
-
-						slog.Info("Broadcasted Gemini audio",
-							"event", "gemini_bcast_ok",
-							"participant", g.participantID,
-							"size_bytes", len(resampledAudio))
+						slog.Info("Broadcasted Gemini audio", "event", "gemini_bcast_ok", "participant", g.participantID, "size_bytes", len(resampledAudio))
 					}
 				}
 			}
@@ -454,6 +374,7 @@ func (g *GeminiHandler) receiveResponses() {
 
 				// Check for interruption flag
 				if message.ServerContent.Interrupted {
+					g.resetOutputResampler()
 					slog.Info("Gemini interruption detected, flushing queues",
 						"event", "gemini_interrupted",
 						"participant", g.participantID)
@@ -572,6 +493,9 @@ func (g *GeminiHandler) Close() error {
 				"error", err.Error())
 		}
 	}
+
+	// Release the streaming output resampler after the Live session has stopped.
+	g.closeOutputResampler()
 
 	// Note: genai.Client doesn't have a Close method, cleanup is handled via context cancellation
 
