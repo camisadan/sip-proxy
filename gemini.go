@@ -35,6 +35,9 @@ type GeminiHandler struct {
 	sessionClosed     bool
 	sessionMu         sync.RWMutex
 	sessionConfig      *SessionConfig
+	inputResamplerMu   sync.Mutex
+	inputResampler     *resample.Resampler
+	inputResamplerBuf  bytes.Buffer
 	outputResamplerMu  sync.Mutex
 	outputResampler    *resample.Resampler
 	outputResamplerBuf bytes.Buffer
@@ -45,7 +48,8 @@ type GeminiAudioWriter struct {
 	handler *GeminiHandler
 }
 
-// Write receives decoded 8 kHz mono PCM from the SIP/RTP stream and forwards it to Gemini.
+// Write receives decoded 8 kHz mono PCM from SIP/RTP, resamples it continuously
+// to Gemini's required 16 kHz input format, and forwards it to the Live session.
 func (w *GeminiAudioWriter) Write(pcmData []byte) (int, error) {
 	if len(pcmData) == 0 { return 0, nil }
 	if len(pcmData)%2 != 0 { return 0, fmt.Errorf("PCM input has an odd byte count: %d", len(pcmData)) }
@@ -54,13 +58,18 @@ func (w *GeminiAudioWriter) Write(pcmData []byte) (int, error) {
 	session := w.handler.session
 	w.handler.sessionMu.RUnlock()
 	if session == nil || sessionClosed { return 0, io.ErrClosedPipe }
-	// Gemini Live supports native 8 kHz telephony PCM. Send decoded G.711 directly.
-	realtimeInput := genai.LiveRealtimeInput{Audio: &genai.Blob{MIMEType: "audio/pcm;rate=8000", Data: pcmData}}
-	if err := session.SendRealtimeInput(realtimeInput); err != nil {
-		slog.Error("Error sending audio to Gemini", "event", "gemini_audio_error", "participant", w.handler.participantID, "input_rate", 8000, "input_bytes", len(pcmData), "error", err.Error())
+	resampledAudio, err := w.handler.resampleInputAudio(pcmData)
+	if err != nil {
+		slog.Error("Failed to resample caller audio", "event", "gemini_input_resample_error", "participant", w.handler.participantID, "input_bytes", len(pcmData), "error", err.Error())
 		return 0, err
 	}
-	if GEMINI_DEBUG { slog.Debug("Successfully sent 8 kHz PCM to Gemini", "event", "gemini_audio_sent", "participant", w.handler.participantID, "input_bytes", len(pcmData)) }
+	if len(resampledAudio) == 0 { return len(pcmData), nil }
+	realtimeInput := genai.LiveRealtimeInput{Audio: &genai.Blob{MIMEType: "audio/pcm;rate=16000", Data: resampledAudio}}
+	if err := session.SendRealtimeInput(realtimeInput); err != nil {
+		slog.Error("Error sending audio to Gemini", "event", "gemini_audio_error", "participant", w.handler.participantID, "input_rate", 16000, "input_bytes", len(resampledAudio), "error", err.Error())
+		return 0, err
+	}
+	if GEMINI_DEBUG { slog.Debug("Successfully sent 16 kHz PCM to Gemini", "event", "gemini_audio_sent", "participant", w.handler.participantID, "input_bytes", len(pcmData), "resampled_bytes", len(resampledAudio)) }
 	return len(pcmData), nil
 }
 
@@ -132,7 +141,7 @@ func (g *GeminiHandler) Start() error {
 	// Use the configured Gemini Live model, defaulting to the current stable model.
 	model := os.Getenv("GEMINI_MODEL")
 	if model == "" {
-		model = "gemini-4-live"
+		model = "gemini-3.8-live"
 	}
 
 	slog.Info("Connecting to Gemini model",
@@ -214,6 +223,39 @@ func (g *GeminiHandler) Start() error {
 	go g.receiveResponses()
 
 	return nil
+}
+
+// resampleInputAudio converts caller audio from 8 kHz SIP PCM to the 16 kHz
+// input format required by Gemini 3.8 Live. Its SoXR state is preserved between
+// RTP packets so every packet does not restart the resampling filter.
+func (g *GeminiHandler) resampleInputAudio(audioData []byte) ([]byte, error) {
+	g.inputResamplerMu.Lock()
+	defer g.inputResamplerMu.Unlock()
+	if g.inputResampler == nil {
+		resampler, err := resample.New(&g.inputResamplerBuf, 8000.0, 16000.0, 1, resample.I16, resample.HighQ)
+		if err != nil { return nil, fmt.Errorf("create 8 kHz to 16 kHz resampler: %w", err) }
+		g.inputResampler = resampler
+	}
+	g.inputResamplerBuf.Reset()
+	if _, err := g.inputResampler.Write(audioData); err != nil {
+		g.inputResamplerBuf.Reset()
+		return nil, fmt.Errorf("write caller audio to resampler: %w", err)
+	}
+	output := append([]byte(nil), g.inputResamplerBuf.Bytes()...)
+	g.inputResamplerBuf.Reset()
+	return output, nil
+}
+
+// closeInputResampler releases the native SoXR state allocated for caller audio.
+func (g *GeminiHandler) closeInputResampler() {
+	g.inputResamplerMu.Lock()
+	defer g.inputResamplerMu.Unlock()
+	if g.inputResampler != nil {
+		g.inputResamplerBuf.Reset()
+		if err := g.inputResampler.Close(); err != nil { slog.Warn("Failed to close Gemini input resampler", "event", "gemini_input_resample_close_error", "participant", g.participantID, "error", err.Error()) }
+		g.inputResampler = nil
+	}
+	g.inputResamplerBuf.Reset()
 }
 
 // resampleOutputAudio converts Gemini's 24 kHz PCM stream to 8 kHz PCM for RTP.
@@ -494,7 +536,8 @@ func (g *GeminiHandler) Close() error {
 		}
 	}
 
-	// Release the streaming output resampler after the Live session has stopped.
+	// Release both streaming resamplers after the Live session has stopped.
+	g.closeInputResampler()
 	g.closeOutputResampler()
 
 	// Note: genai.Client doesn't have a Close method, cleanup is handled via context cancellation
