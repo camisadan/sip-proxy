@@ -91,6 +91,9 @@ Create a `.env` file in the project root (use [.env.example](.env.example) as a 
 # Required: Google API key for Gemini AI
 GOOGLE_API_KEY=your-api-key-here
 
+# Optional: Gemini Live model (default: gemini-3.8-live)
+GEMINI_MODEL=gemini-3.8-live
+
 # Optional: Log output format (json or text)
 # Default: json
 # Use "text" for human-readable console output during development
@@ -367,7 +370,7 @@ LOG_LEVEL=debug ./sip-proxy
 
 ## Limitations
 
-- Single Gemini model supported: `gemini-live-2.5-flash-preview`
+- Uses the Gemini Live model from `GEMINI_MODEL` (default: `gemini-3.8-live`).
 - No DTMF (touch-tone) support currently
 - No call recording functionality
 - No conference call support (architecture supports it, not implemented)

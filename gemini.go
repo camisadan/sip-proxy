@@ -226,8 +226,11 @@ func (g *GeminiHandler) Start() error {
 		"event", "gemini_handler_start",
 		"participant", g.participantID)
 
-	// Determine model based on backend
-	model := "gemini-live-2.5-flash-preview"
+	// Use the configured Gemini Live model, defaulting to the current stable model.
+	model := os.Getenv("GEMINI_MODEL")
+	if model == "" {
+		model = "gemini-3.8-live"
+	}
 
 	slog.Info("Connecting to Gemini model",
 		"event", "gemini_connect",
